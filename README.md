@@ -128,6 +128,39 @@ criba-ref abstracts --retry                     # ask again for those not found 
 
 `-c DIR` (or `-c FILE`) points to the project config when you are not in its folder. Command-line options override the config file.
 
+## PDFs for the second screening
+
+`criba-ref pdfs` downloads an open-access PDF of each reference, checks that it is the right paper, and keeps it with its text, ready for a full-text screening. It is meant for the references that passed the first screening:
+
+```sh
+criba-ref pdfs --decision include,maybe --dry-run   # which references would be fetched
+criba-ref pdfs --decision include,maybe             # fetch them
+criba-ref pdfs --decision include,maybe --missing missing-pdfs.csv   # and list those still without a PDF
+criba-ref pdfs --add ID paper.pdf --url https://...  # record a PDF found by hand
+criba-ref pdfs --retry                              # ask again for those not found before
+criba-ref pdfs --text-only                          # extract the text again from the PDFs kept
+```
+
+- **Which references.** Those in `input.file`. `--decision include,maybe` keeps the ones whose result (in `output.dir`, or `-o DIR` for another model's results) has one of those labels for the question `decision` (`--question` picks another one). `--ids` and `--ids-file` choose by id.
+- **Open access only.** Sources, tried in order until one gives a PDF that passes the checks (`[pdfs] sources`, or `--sources`):
+  1. `listed`: a link to the PDF in the list itself (a `pdf`, `pdf_url` or `fulltext url` column, `L1` in RIS, `pdf` in BibTeX);
+  2. `openalex`: the locations OpenAlex marks as open access, the published version first, then the accepted manuscript, then the preprint;
+  3. `unpaywall`: the same from Unpaywall. Unpaywall needs a contact address in every request, so **it is disabled unless you set `[pdfs] mailto`** (criba-ref never sends an address you did not set). Setting it is recommended: Unpaywall is the main index of open-access copies, and it often finds repository and author copies that the other sources miss;
+  4. `semanticscholar`: its open-access PDF;
+  5. `arxiv`: by an arXiv DOI or a close title match (a preprint);
+  6. `landing`: the `citation_pdf_url` of the DOI landing page, **only when OpenAlex says the work is open access**, so a paywalled PDF that a university network happens to serve is never taken.
+- **Checks.** A download is kept only when it is a PDF, smaller than `max_mb`, and (with `pypdf`) its first two pages contain the reference's title (similarity ≥ `min_similarity`, 0.9, ignoring case, accents, punctuation, line breaks and hyphenation). A file that fails is not kept and the next source is tried. Without pypdf the file is kept unchecked: install it with `.venv/bin/pip install -e '.[pdf]'`.
+- **Files.** `<id>.pdf` and its text in `[pdfs] dir`. Put that folder outside git if the PDFs are many or large; only the cache needs to be in the repository.
+- **Text engine** (`[pdfs] text`, or `--text-engine`):
+  - `pypdf` (the default): plain text, `<id>.txt`, pages separated by form feeds;
+  - `liteparse`: Markdown, `<id>.md`, with headings, whole paragraphs and tables (formulas in LaTeX), and without running headers and footers. It is better for a model, which can then be given only some sections. It needs `.venv/bin/pip install -e '.[liteparse]'` ([LiteParse](https://github.com/run-llama/liteparse), Apache-2.0, runs locally). About 1 s for a 40-page paper. `[pdfs] ocr = true` (or `--ocr`) also reads pages without a text layer (scanned) with its built-in Tesseract, about ten times slower;
+  - `""` (or `--text-engine none`): no text.
+
+  `--text-only` makes the text again with the current engine and removes the file made by the other one. The cache notes which engine (and version) made each text, and `text_error` when it failed (the PDF is kept).
+- **Cache.** Every lookup is kept in `pdfs.jsonl` (`[pdfs] cache`), one line per reference (the last one counts): found or not, the source, the version, the link, the landing page, the file, its size, SHA-256, pages and title check, the number of characters of text, what each source said, and the date. A reference is not asked again once found (unless its file is gone) or tried everywhere without errors; network errors and rate limits are tried again on the next run.
+- **What is not found.** `--missing FILE` writes a CSV of the selected references without a PDF, with the DOI link, the landing page and what each source said. A person or an agent can look for them; `--add ID FILE` checks a PDF found that way (`--force` keeps it even if the title check fails), copies it into the folder and records it as `manual`, with `--url` and `--note`.
+- **Text quality.** Some fonts map their ligatures (ff, fi) to private-use characters, so both engines give `E\uE004ect` for `Effect`: readable, but worth knowing before searching the text. liteparse also turns some lines into headings that are not (running titles, author lines, paragraphs that start in bold).
+
 ## The config
 
 `criba-ref init` writes a commented example. The parts:
@@ -290,6 +323,7 @@ Every report states the date, the criba-ref version, the command line and the co
 - With `anthropic`, the same text goes to the Anthropic API under the organisation of your API key, with its data retention settings.
 
 With `criba-ref abstracts`, the titles and DOIs of the references without an abstract are sent to the sources listed above.
+With `criba-ref pdfs`, the titles and DOIs of the selected references are sent to the sources in `[pdfs] sources`, and the contact address to Unpaywall if `[pdfs] mailto` is set.
 
 ## Tests
 
@@ -303,6 +337,8 @@ With `criba-ref abstracts`, the titles and DOIs of the references without an abs
 - Several models per reference, with an agreement rule and a third model or a person for the disagreements.
 - Stratified samples for the expert sheet (more likely includes, with weights to keep recall unbiased).
 - A back-end for OpenAI-compatible servers.
+- Screening the full text kept by `pdfs` (now the model reads only the title and abstract).
+- Europe PMC as a source of PDFs; mapping the private-use ligature characters back to ff, fi, fl.
 - Running several references at once with `run` (it asks one at a time; `batch` sends them all at once, but only to the Anthropic API).
 - Several experts on one computer: the labelling page keeps its answers in the browser per sheet, not per person, so two people in the same browser overwrite each other. Use separate browsers or computers.
 - A consensus of several experts as the reference in `compare` (now it compares each expert with each model and with the others).

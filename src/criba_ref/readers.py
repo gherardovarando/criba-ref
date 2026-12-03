@@ -19,6 +19,7 @@ CANDIDATES = {
     "authors": ["authors", "author", "au", "author full names"],
     "keywords": ["keywords", "author keywords", "kw", "de"],
     "url": ["url", "link", "ur"],
+    "pdf": ["pdf", "pdf_url", "pdf url", "fulltext url", "l1"],
 }
 
 
@@ -33,6 +34,7 @@ class Item:
     keywords: list = field(default_factory=list)
     source: str = ""
     url: str = ""
+    pdf: str = ""     # a link to the full text (PDF), when the list gives one
 
     def meta(self):
         """What goes into the result file about the item (no abstract: the input file has it)."""
@@ -91,7 +93,8 @@ def make_item(rec, source):
     return Item(id=doi or own or hashed_id(title, year), title=title, abstract=clean_text(rec.get("abstract")),
                 year=year, doi=doi, authors=split_list(rec.get("authors")),
                 keywords=split_list(rec.get("keywords"), r"\s*[;,]\s*"), source=source,
-                url=clean_text(rec.get("url")) or (f"https://doi.org/{doi}" if doi else ""))
+                url=clean_text(rec.get("url")) or (f"https://doi.org/{doi}" if doi else ""),
+                pdf=clean_text(rec.get("pdf")))
 
 
 def map_fields(row, mapping):
@@ -113,7 +116,8 @@ def map_fields(row, mapping):
 
 RIS_LINE = re.compile(r"^([A-Z][A-Z0-9])  -(?: (.*))?$")
 RIS_MAP = {"TI": "title", "T1": "title", "AB": "abstract", "N2": "abstract", "DO": "doi", "PY": "year",
-           "Y1": "year", "DA": "year", "ID": "id", "AN": "id", "AU": "authors", "A1": "authors", "KW": "keywords", "UR": "url"}
+           "Y1": "year", "DA": "year", "ID": "id", "AN": "id", "AU": "authors", "A1": "authors", "KW": "keywords", "UR": "url",
+           "L1": "pdf"}
 RIS_LISTS = {"authors", "keywords"}
 
 
@@ -246,7 +250,8 @@ def parse_bib(text):
                      "abstract": latex_to_text(f.get("abstract", "")), "doi": f.get("doi", ""),
                      "year": f.get("year") or f.get("date", ""),
                      "authors": [latex_to_text(a) for a in re.split(r"\s+and\s+", f.get("author", "")) if a.strip()],
-                     "keywords": latex_to_text(f.get("keywords", "")), "url": f.get("url", "")})
+                     "keywords": latex_to_text(f.get("keywords", "")), "url": f.get("url", ""),
+                     "pdf": f.get("pdf", "")})
     return recs
 
 

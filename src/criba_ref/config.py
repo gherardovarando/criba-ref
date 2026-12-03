@@ -30,6 +30,12 @@ DEFAULTS = {
     # `criba-ref abstracts`: where to look up missing abstracts
     "abstracts": {"cache": "abstracts.jsonl", "sources": ["openalex", "crossref", "arxiv", "semanticscholar"],
                   "min_similarity": 0.95, "delay": 1.0, "timeout": 30, "mailto": ""},
+    # `criba-ref pdfs`: where to look for open-access PDFs, and where to keep them
+    "pdfs": {"dir": "pdfs", "cache": "pdfs.jsonl",
+             "sources": ["listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"],
+             "min_similarity": 0.9, "delay": 1.0, "timeout": 60, "mailto": "", "max_mb": 50,
+             "text": "pypdf",    # the text engine: "pypdf", "liteparse" (Markdown), or "" for no text
+             "ocr": False},      # liteparse only: OCR of pages without text (slower)
     "question": [],
 }
 
@@ -75,7 +81,8 @@ def load(path=None, overrides=None):
     base = p.parent.resolve()
     cfg["_path"] = str(p.resolve())
     cfg["_base"] = str(base)
-    for section, key in (("input", "file"), ("output", "dir"), ("prompt", "file"), ("abstracts", "cache")):
+    for section, key in (("input", "file"), ("output", "dir"), ("prompt", "file"), ("abstracts", "cache"),
+                         ("pdfs", "dir"), ("pdfs", "cache")):
         if cfg[section][key]:
             cfg[section][key] = str((base / Path(cfg[section][key]).expanduser()).resolve())
     validate(cfg)
@@ -100,6 +107,16 @@ def validate(cfg):
         raise ConfigError(f"abstracts.sources must be a list of {', '.join(known)}")
     if not 0 < float(a["min_similarity"]) <= 1:
         raise ConfigError("abstracts.min_similarity must be in (0, 1]")
+    pd = cfg["pdfs"]
+    known = ("listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")  # pdfs.SOURCES
+    if not isinstance(pd["sources"], list) or not pd["sources"] or any(x not in known for x in pd["sources"]):
+        raise ConfigError(f"pdfs.sources must be a list of {', '.join(known)}")
+    if not 0 < float(pd["min_similarity"]) <= 1:
+        raise ConfigError("pdfs.min_similarity must be in (0, 1]")
+    if pd["text"] not in (True, False, "", "pypdf", "liteparse"):
+        raise ConfigError(f"pdfs.text must be \"pypdf\", \"liteparse\" or \"\" (no text), not {pd['text']!r}")
+    if not float(pd["max_mb"]) > 0:
+        raise ConfigError("pdfs.max_mb must be positive")
     qs = cfg["question"]
     if not qs:
         raise ConfigError("no [[question]] in the config: add at least one")

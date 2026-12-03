@@ -73,3 +73,14 @@ sources = ["openalex", "crossref", "arxiv", "semanticscholar"]
 min_similarity = 0.95        # how close a title must be to accept a record found by title
 delay = 1.0                  # seconds between requests to the same site
 # mailto = ""                # contact address for Crossref's polite pool (sent only if set)
+
+[pdfs]                       # `criba-ref pdfs`: open-access PDFs (and their text) for a full-text screening
+dir = "pdfs"                 # where the PDFs go: can be outside the repository, e.g. "~/Documents/review-pdfs"
+cache = "pdfs.jsonl"         # every lookup, with its source, link, version and SHA-256
+sources = ["listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"]
+min_similarity = 0.9         # how close the title on the first pages must be
+max_mb = 50
+text = "pypdf"               # the text engine: "pypdf" (plain text), "liteparse" (Markdown; pip install liteparse), "" (none)
+# ocr = false               # liteparse: OCR the pages without a text layer (scanned), slower
+# mailto = "you@example.org" # contact address for Unpaywall: recommended. Sent only if set;
+                             # without it Unpaywall is skipped

@@ -4,7 +4,8 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, abstracts, backends, batch, compare, config, export, prompt, readers, report, screen, sheet
+from . import (__version__, abstracts, backends, batch, compare, config, export, pdfs, prompt, readers, report, screen,
+               sheet)
 
 
 def common():
@@ -75,6 +76,32 @@ def parser():
     a.add_argument("--no-lookup", action="store_true", help="ask nothing, only write the list from the cache")
     a.add_argument("--dry-run", action="store_true", help="list what would be looked up, ask nothing")
     a.add_argument("--force", action="store_true", help="overwrite FILE if it exists")
+    pd = sub.add_parser("pdfs", parents=[c], help="download open-access PDFs and their text, for a full-text screening",
+                        description="Look for an open-access PDF of each reference (pdfs.sources, best first: the "
+                                    "list's own pdf link, OpenAlex, Unpaywall, Semantic Scholar, arXiv, the DOI "
+                                    "landing page), check that it is the right paper, keep it with its text in "
+                                    "pdfs.dir, and note every lookup in pdfs.cache.")
+    pd.add_argument("--decision", metavar="LABELS",
+                    help="only the items whose result (in output.dir, or -o) has one of these comma-separated "
+                         "labels, e.g. include,maybe")
+    pd.add_argument("--question", default="decision", help="the question --decision looks at (default: decision)")
+    pd.add_argument("--ids", nargs="+", help="only these item ids")
+    pd.add_argument("--ids-file", metavar="FILE", help="only the items listed in FILE, one id per line")
+    pd.add_argument("-n", "--limit", type=int, help="fetch at most N items in this run")
+    pd.add_argument("--sources", help=f"comma-separated, in order (default: pdfs.sources; any of {', '.join(pdfs.SOURCES)})")
+    pd.add_argument("--dir", help="the folder for the PDFs (overrides pdfs.dir)")
+    pd.add_argument("--retry", action="store_true", help="also ask again for those not found before")
+    pd.add_argument("--dry-run", action="store_true", help="list what would be fetched, ask nothing")
+    pd.add_argument("--missing", metavar="FILE", help="write a CSV of the selected items still without a PDF")
+    pd.add_argument("--add", nargs=2, metavar=("ID", "PDF"), help="record a PDF found by hand for item ID")
+    pd.add_argument("--url", default="", help="with --add: where the PDF was found")
+    pd.add_argument("--note", default="", help="with --add: a note for the cache")
+    pd.add_argument("--force", action="store_true", help="with --add: keep the PDF even if its title check fails")
+    pd.add_argument("--text-only", action="store_true", help="only extract the text again from the PDFs kept")
+    pd.add_argument("--text-engine", choices=["pypdf", "liteparse", "none"],
+                    help="how to extract the text (overrides pdfs.text): pypdf (plain text), liteparse (Markdown), none")
+    pd.add_argument("--ocr", action=argparse.BooleanOptionalAction, default=None,
+                    help="liteparse: OCR the pages without text (overrides pdfs.ocr)")
     k = sub.add_parser("compare", help="compare screenings: result folders and CSV labels",
                        description="Compare two or more screenings question by question. A source is a results "
                                    "folder or a CSV with an id column and question columns (e.g. a filled-in "
@@ -325,6 +352,66 @@ def cmd_abstracts(args):
               f"Set input.file to it to screen with these abstracts.", file=sys.stderr)
 
 
+def cmd_pdfs(args):
+    cfg = load(args)
+    opts = dict(cfg["pdfs"])
+    if args.dir:
+        opts["dir"] = str(Path(args.dir).expanduser().resolve())
+    if args.sources:
+        opts["sources"] = [x.strip() for x in args.sources.split(",") if x.strip()]
+        bad = set(opts["sources"]) - set(pdfs.SOURCES)
+        if bad:
+            sys.exit(f"error: unknown source(s) {', '.join(sorted(bad))}")
+    if args.text_engine:
+        opts["text"] = "" if args.text_engine == "none" else args.text_engine
+    if args.ocr is not None:
+        opts["ocr"] = args.ocr
+    engine = pdfs.engine_of(opts)
+    why = pdfs.engine_ready(engine) if engine else None
+    if why:
+        sys.exit(f"error: text engine: {why}, or set pdfs.text to another engine")
+    if "unpaywall" in opts["sources"] and not opts["mailto"]:
+        opts["sources"] = [x for x in opts["sources"] if x != "unpaywall"]  # it needs a contact address
+        print("note: unpaywall skipped: it needs a contact address; set pdfs.mailto to use it (recommended)",
+              file=sys.stderr)
+    items, _ = items_of(cfg)
+    if args.add:
+        it = next((x for x in items if x.id == args.add[0]), None)
+        if it is None:
+            sys.exit(f"error: no item with id {args.add[0]!r}")
+        if not Path(args.add[1]).is_file():
+            sys.exit(f"error: no file {args.add[1]}")
+        rec, why = pdfs.add_manual(it, args.add[1], opts, url=args.url, note=args.note, force=args.force)
+        if rec is None:
+            sys.exit(f"error: {args.add[1]}: {why}" + (" (use --force to keep it anyway)" if why.startswith("title") else ""))
+        print(f"kept {opts['dir']}/{rec['file']} for {it.id} (title check {rec.get('title_check')})", file=sys.stderr)
+        return
+    want = set(args.ids or []) | set(read_ids(args.ids_file) if args.ids_file else [])
+    if want:
+        items = [it for it in items if it.id in want]
+        if want - {it.id for it in items}:
+            print(f"warning: no item with id {', '.join(sorted(want - {it.id for it in items}))}", file=sys.stderr)
+    if args.decision:
+        labels = [x.strip() for x in args.decision.split(",") if x.strip()]
+        items = pdfs.select_by_label(cfg, items, args.question, labels)
+        print(f"{len(items)} items with {args.question} {' or '.join(labels)} in {cfg['output']['dir']}",
+              file=sys.stderr)
+    if args.text_only:
+        if not engine:
+            sys.exit("error: --text-only needs a text engine (pdfs.text or --text-engine)")
+        print(f"text extracted again with {engine} from {pdfs.text_again(items, opts)} PDFs", file=sys.stderr)
+        return
+    print(f"{len(items)} items; sources {', '.join(opts['sources'])}; text {engine or 'none'}"
+          + (" with OCR" if engine == "liteparse" and opts.get("ocr") else "")
+          + f"; PDFs in {opts['dir']}; cache {opts['cache']}", file=sys.stderr)
+    asked, found = pdfs.run(items, opts, limit=args.limit, retry=args.retry, dry_run=args.dry_run)
+    if not args.dry_run:
+        print(f"looked for {asked}, found {found}", file=sys.stderr)
+    if args.missing:
+        n = pdfs.write_missing(items, opts, args.missing)
+        print(f"wrote {args.missing}: {n} items without a PDF", file=sys.stderr)
+
+
 def cmd_compare(args):
     cfg = config.load(args.config)
     qids = [q["id"] for q in pick_questions(cfg, args.questions)] if args.questions else None
@@ -342,7 +429,7 @@ def cmd_compare(args):
 
 COMMANDS = {"init": cmd_init, "check": cmd_check, "prompt": cmd_prompt, "run": cmd_run, "export": cmd_export,
             "stats": cmd_stats, "sheet": cmd_sheet, "compare": cmd_compare,
-            "abstracts": cmd_abstracts, "batch": cmd_batch}
+            "abstracts": cmd_abstracts, "batch": cmd_batch, "pdfs": cmd_pdfs}
 
 
 def main(argv=None):

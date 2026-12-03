@@ -76,6 +76,13 @@ class Http:
         self.last = {}
 
     def get(self, url, headers=None):
+        status, body, _, _ = self.request(url, headers)
+        return status, body.decode("utf-8", errors="replace")
+
+    def request(self, url, headers=None, max_bytes=None, soft=(404,)):
+        """-> (status, body bytes, final URL after redirects, content type). The HTTP codes in `soft` are
+        returned with an empty body; other errors raise FetchError. A body longer than max_bytes is cut
+        at max_bytes + 1 bytes, so the caller can tell it was too long."""
         host = urllib.parse.urlsplit(url).netloc
         wait = ARXIV_DELAY if "arxiv.org" in host else self.delay
         for attempt in range(self.tries):
@@ -86,10 +93,11 @@ class Http:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return r.status, r.read().decode("utf-8", errors="replace")
+                    body = r.read() if max_bytes is None else r.read(max_bytes + 1)
+                    return r.status, body, r.geturl(), r.headers.get("Content-Type", "")
             except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    return 404, ""
+                if e.code in soft:
+                    return e.code, b"", url, ""
                 if e.code in (429, 500, 502, 503, 504) and attempt + 1 < self.tries:
                     after = e.headers.get("Retry-After", "")
                     self.sleep(float(after) if after.isdigit() else 2 ** attempt * max(wait, 1))

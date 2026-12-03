@@ -1,0 +1,480 @@
+"""Download open-access PDFs of references, check them, and extract their text (for a full-text screening).
+
+The text comes from pypdf (plain text) or, if installed, liteparse (Markdown with headings and tables).
+
+Sources are tried in order (`[pdfs] sources`), and within a source the published version comes before the
+accepted manuscript and the preprint. Only open-access copies are taken: links that the list itself gives,
+OpenAlex and Unpaywall locations marked open access, Semantic Scholar's open-access PDF, arXiv, and the
+`citation_pdf_url` of the DOI landing page when OpenAlex says the work is open access (so that a paywalled
+PDF that a university network happens to serve is never taken).
+
+Every download is checked before it is kept: it must be a PDF, not too large, and (with pypdf) its first
+two pages must contain the reference's title. Every lookup is kept in a cache (JSONL, one line per
+reference; the last line wins) with the source, the link, the version, the checks and a SHA-256 of the
+file, so it is clear where each PDF came from. The PDFs and their text go to `[pdfs] dir`, which can be
+outside the git repository.
+
+Unpaywall needs a contact address in every request: it is used only when `[pdfs] mailto` is set.
+"""
+import csv
+import difflib
+import hashlib
+import io
+import logging
+import os
+import re
+import sys
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+
+from . import abstracts as A
+from . import export, readers, screen
+
+SOURCES = ("listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")
+VERSION_RANK = {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 2}
+SOFT = (401, 402, 403, 404, 410, 451)  # the copy is not there or not free: try the next one
+RECORD_SIMILARITY = 0.95  # a record found by title search, as in `abstracts`
+
+
+# ---------- candidates: each source returns [{url, version, landing}] ----------
+
+def cand(url, version="", landing=""):
+    return {"url": url, "version": version or "", "landing": landing or ""}
+
+
+def is_web(url):
+    return urllib.parse.urlsplit(url or "").scheme in ("http", "https")
+
+
+def matches(item, title, year, opts):
+    """A record found by title search is the reference only when the titles are nearly the same."""
+    return A.similarity(item.title, title) >= RECORD_SIMILARITY and A.year_ok(item.year, year)
+
+
+def oa_work(item, http, opts, ctx):
+    """The OpenAlex record of the reference (by DOI, else by a close title), asked once per reference."""
+    if "openalex" in ctx:
+        return ctx["openalex"]
+    key = os.environ.get("OPENALEX_API_KEY", "")
+    extra = f"&api_key={A.q(key)}" if key else ""
+    sel = "select=id,doi,title,publication_year,open_access,primary_location,locations"
+    work = None
+    if item.doi:
+        work = A.get_json(http, f"https://api.openalex.org/works/doi:{A.q(item.doi)}?{sel}{extra}")
+        if work and item.title and A.similarity(item.title, work.get("title")) < A.DOI_MIN_SIMILARITY:
+            work = None  # a wrong DOI
+    elif item.title:
+        data = A.get_json(http, f"https://api.openalex.org/works?search={A.q(A.query_title(item.title))}"
+                                f"&per-page=5&{sel}{extra}") or {}
+        work = next((w for w in data.get("results", [])
+                     if matches(item, w.get("title"), str(w.get("publication_year") or ""), opts)), None)
+    ctx["openalex"] = work
+    if work:
+        land = (work.get("primary_location") or {}).get("landing_page_url")
+        ctx.setdefault("landing", land or "")
+    return work
+
+
+def listed(item, http, opts, ctx):
+    if not is_web(item.pdf):
+        ctx["why"] = "no pdf link in the list"
+        return []
+    return [cand(item.pdf)]
+
+
+def openalex(item, http, opts, ctx):
+    work = oa_work(item, http, opts, ctx) or {}
+    out = [cand(loc["pdf_url"], loc.get("version"), loc.get("landing_page_url"))
+           for loc in work.get("locations") or [] if loc.get("is_oa") and is_web(loc.get("pdf_url"))]
+    return sorted(out, key=lambda c: VERSION_RANK.get(c["version"], 3))
+
+
+def unpaywall(item, http, opts, ctx):
+    if not item.doi or not opts.get("mailto"):
+        return []
+    data = A.get_json(http, f"https://api.unpaywall.org/v2/{A.q(item.doi)}?email={A.q(opts['mailto'])}") or {}
+    locs = [data.get("best_oa_location") or {}] + (data.get("oa_locations") or [])
+    out = [cand(loc["url_for_pdf"], loc.get("version"), loc.get("url_for_landing_page"))
+           for loc in locs if is_web(loc.get("url_for_pdf"))]
+    return sorted(out, key=lambda c: VERSION_RANK.get(c["version"], 3))  # stable: the best location first
+
+
+def semanticscholar(item, http, opts, ctx):
+    key = os.environ.get("S2_API_KEY", "")
+    head = {"x-api-key": key} if key else None
+    f = "fields=title,year,openAccessPdf,externalIds"
+    base = "https://api.semanticscholar.org/graph/v1/paper"
+    if item.doi:
+        w = A.get_json(http, f"{base}/DOI:{A.q(item.doi)}?{f}", head)
+        if w and item.title and A.similarity(item.title, w.get("title")) < A.DOI_MIN_SIMILARITY:
+            w = None
+    elif item.title:
+        data = A.get_json(http, f"{base}/search/match?query={A.q(A.query_title(item.title))}&{f}", head) or {}
+        w = next((x for x in data.get("data", []) if matches(item, x.get("title"), str(x.get("year") or ""), opts)),
+                 None)
+    else:
+        w = None
+    url = ((w or {}).get("openAccessPdf") or {}).get("url")
+    return [cand(url)] if is_web(url) else []
+
+
+def arxiv(item, http, opts, ctx):
+    """By an arXiv DOI, else by a close title among the arXiv search results. Always a preprint."""
+    m = re.match(r"10\.48550/arxiv\.(.+)$", item.doi or "")
+    if m:
+        return [cand(f"https://arxiv.org/pdf/{m.group(1)}", "submittedVersion",
+                     f"https://arxiv.org/abs/{m.group(1)}")]
+    out = []
+    for e in A.arxiv(readers.Item(id=item.id, title=item.title), http, opts):
+        if matches(item, e["title"], e["year"], opts) and "/abs/" in e["url"]:
+            out.append(cand(e["url"].replace("/abs/", "/pdf/", 1).replace("http://", "https://", 1),
+                            "submittedVersion", e["url"]))
+    return out[:1]
+
+
+META_PDF = re.compile(r"""<meta\s[^>]*?(?:name|property)\s*=\s*["']citation_pdf_url["'][^>]*>""", re.I)
+CONTENT = re.compile(r"""content\s*=\s*["']([^"']+)["']""", re.I)
+
+
+def landing(item, http, opts, ctx):
+    """The citation_pdf_url of the DOI landing page, only for works that OpenAlex says are open access."""
+    if not item.doi:
+        ctx["why"] = "no DOI"
+        return []
+    work = oa_work(item, http, opts, ctx)
+    if not work or not (work.get("open_access") or {}).get("is_oa"):
+        ctx["why"] = "not open access in OpenAlex" if work else "no OpenAlex record to tell if open access"
+        return []
+    status, body, final, _ = http.request(f"https://doi.org/{A.q(item.doi)}", soft=SOFT, max_bytes=5_000_000)
+    if status != 200:
+        ctx["why"] = f"landing page HTTP {status}"
+        return []
+    ctx["landing"] = final
+    m = META_PDF.search(body.decode("utf-8", errors="replace"))
+    c = CONTENT.search(m.group(0)) if m else None
+    if not c:
+        ctx["why"] = "no citation_pdf_url on the landing page"
+        return []
+    return [cand(urllib.parse.urljoin(final, c.group(1).replace("&amp;", "&")), "publishedVersion", final)]
+
+
+FIND = {"listed": listed, "openalex": openalex, "unpaywall": unpaywall, "semanticscholar": semanticscholar,
+        "arxiv": arxiv, "landing": landing}
+
+
+# ---------- checks ----------
+
+def title_score(title, text):
+    """How well the title appears in the text, 0..1. Spaces are dropped before comparing, so line breaks
+    and hyphenation inside the title don't matter."""
+    t = A.norm_title(title).split()
+    words = A.norm_title(text).split()
+    if not t or not words:
+        return 0.0
+    tj = "".join(t)
+    if tj in "".join(words):
+        return 1.0
+    best, n = 0.0, len(t)
+    for k in (n - 1, n, n + 1, n + 2):  # a hyphen or a line break can split or join words
+        if k < 1:
+            continue
+        for i in range(max(1, len(words) - k + 1)):
+            w = "".join(words[i:i + k])
+            sm = difflib.SequenceMatcher(None, tj, w, autojunk=False)
+            if sm.real_quick_ratio() > best and sm.quick_ratio() > best:
+                best = max(best, sm.ratio())
+    return best
+
+
+def read_pdf(data):
+    """-> (pypdf reader, None) or (None, why); (None, None) when pypdf is not installed."""
+    try:
+        import pypdf
+    except ImportError:
+        return None, None
+    logging.getLogger("pypdf").setLevel(logging.ERROR)  # its warnings on damaged files are only noise here
+    try:
+        r = pypdf.PdfReader(io.BytesIO(data))
+        if r.is_encrypted:
+            r.decrypt("")
+        len(r.pages)
+        return r, None
+    except Exception as e:  # pypdf raises many kinds of errors on damaged files
+        return None, f"unreadable PDF ({type(e).__name__})"
+
+
+def page_text(reader, pages):
+    out = []
+    for i in pages:
+        try:
+            out.append(reader.pages[i].extract_text() or "")
+        except Exception:
+            out.append("")
+    return out
+
+
+def check_pdf(data, title, opts):
+    """-> (ok, info, why). info has bytes, sha256, pages, title_check, and the reader to extract text."""
+    head = data[:1024].lstrip()
+    if not head.startswith(b"%PDF"):
+        return False, {}, "not a PDF"
+    if len(data) > opts["max_mb"] * 1_000_000:
+        return False, {}, f"larger than {opts['max_mb']} MB"
+    info = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    reader, why = read_pdf(data)
+    if why:
+        return False, info, why
+    if reader is None:
+        info["title_check"] = "unchecked (pypdf not installed)"
+        return True, info, None
+    info["pages"] = len(reader.pages)
+    first = " ".join(page_text(reader, range(min(2, info["pages"]))))
+    if not first.strip():
+        info["title_check"] = "unchecked (no text on the first pages)"
+    elif title:
+        score = title_score(title, first)
+        info["title_check"] = round(score, 3)
+        if score < opts["min_similarity"]:
+            return False, info, f"title not on the first pages ({score:.2f})"
+    else:
+        info["title_check"] = "unchecked (no title)"
+    info["_reader"] = reader
+    return True, info, None
+
+
+# ---------- text ----------
+
+ENGINES = {"pypdf": ".txt", "liteparse": ".md"}  # the text engine and the extension of the file it writes
+
+
+class TextError(Exception):
+    pass
+
+
+def engine_of(opts):
+    """[pdfs] text: "pypdf", "liteparse", or "" / false for no text (true means "pypdf")."""
+    v = opts.get("text", "pypdf")
+    return "pypdf" if v is True else (v or "")
+
+
+def engine_ready(engine):
+    """-> None when the engine can be used, else why not."""
+    try:
+        if engine == "pypdf":
+            import pypdf  # noqa: F401
+        elif engine == "liteparse":
+            import liteparse  # noqa: F401
+    except ImportError:
+        return f"{engine} is not installed (.venv/bin/pip install {engine})"
+    return None
+
+
+_LITEPARSE = {}  # one parser per OCR setting
+
+
+def extract(engine, pdf_path, opts, reader=None):
+    """-> (text, what made it). pypdf: plain text, pages separated by a form feed. liteparse: Markdown
+    (headings, paragraphs, tables), with OCR of pages without text only if [pdfs] ocr = true."""
+    why = engine_ready(engine)
+    if why:
+        raise TextError(why)
+    if engine == "pypdf":
+        import pypdf
+        if reader is None:
+            reader, why = read_pdf(Path(pdf_path).read_bytes())
+            if reader is None:
+                raise TextError(why or "pypdf is not installed")
+        return "\f".join(page_text(reader, range(len(reader.pages)))), f"pypdf {pypdf.__version__}"
+    import liteparse
+    ocr = bool(opts.get("ocr"))
+    if ocr not in _LITEPARSE:
+        _LITEPARSE[ocr] = liteparse.LiteParse(output_format="markdown", image_mode="off", ocr_enabled=ocr,
+                                              quiet=True)
+    try:
+        text = _LITEPARSE[ocr].parse(str(pdf_path)).text
+    except Exception as e:  # liteparse.ParseError and the like: keep the PDF, note the error
+        raise TextError(f"liteparse: {type(e).__name__}: {str(e)[:200]}") from None
+    return text, f"liteparse {liteparse.__version__}" + (" with OCR" if ocr else "")
+
+
+def write_text(item_id, pdf_path, opts, reader=None):
+    """Write the text of the PDF next to it. -> the fields for the cache record (none without an engine)."""
+    engine = engine_of(opts)
+    if not engine:
+        return {}
+    try:
+        text, made_by = extract(engine, pdf_path, opts, reader)
+    except TextError as e:
+        return {"text_error": str(e)}
+    name = stem(item_id) + ENGINES[engine]
+    path = Path(opts["dir"]) / name
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return {"text_file": name, "text_chars": len(text), "text_engine": made_by}
+
+
+# ---------- files ----------
+
+def stem(item_id):
+    return readers.file_name(item_id)[:-len(".json")]
+
+
+def keep(data, info, item_id, opts):
+    """Write the PDF (and its text) into the folder. -> the fields for the cache record."""
+    d = Path(opts["dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    pdf = d / (stem(item_id) + ".pdf")
+    tmp = Path(str(pdf) + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, pdf)
+    rec = {k: v for k, v in info.items() if not k.startswith("_")}
+    rec["file"] = pdf.name
+    rec.update(write_text(item_id, pdf, opts, info.get("_reader")))
+    return rec
+
+
+# ---------- lookup ----------
+
+def look_up(item, http, opts, log=None):
+    """Try the sources in order until a copy passes the checks. -> a cache record."""
+    rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": False, "tried": [], "errors": [],
+           "date": datetime.now().isoformat(timespec="seconds")}
+    ctx, seen = {}, set()
+    max_bytes = int(opts["max_mb"] * 1_000_000)
+    for name in opts["sources"]:
+        try:
+            cands = FIND[name](item, http, opts, ctx)
+        except A.FetchError as e:
+            rec["errors"].append(f"{name}: {e}")
+            continue
+        cands = [c for c in cands if c["url"] not in seen]
+        if not cands:
+            why = ctx.pop("why", None)
+            rec["tried"].append(f"{name}: {why or 'no open-access PDF'}")
+            continue
+        for c in cands:
+            seen.add(c["url"])
+            try:
+                status, data, final, _ = http.request(c["url"], soft=SOFT, max_bytes=max_bytes)
+            except A.FetchError as e:
+                rec["errors"].append(f"{name}: {c['url']}: {e}")
+                continue
+            if status != 200:
+                rec["tried"].append(f"{name}: {c['url']}: HTTP {status}")
+                continue
+            ok, info, why = check_pdf(data, item.title, opts)
+            if not ok:
+                rec["tried"].append(f"{name}: {c['url']}: {why}")
+                continue
+            rec.update(found=True, source=name, version=c["version"], url=c["url"],
+                       landing=c["landing"] or ctx.get("landing", ""), **keep(data, info, item.id, opts))
+            if final != c["url"]:
+                rec["final_url"] = final
+            return rec
+    if ctx.get("landing"):
+        rec["landing"] = ctx["landing"]
+    return rec
+
+
+def needs_lookup(rec, retry, folder):
+    """Not asked yet; asked with errors; found but the file is gone; with retry also the not found."""
+    if rec is None:
+        return True
+    if rec["found"]:
+        return not (Path(folder) / rec.get("file", "")).is_file()
+    return bool(rec["errors"]) or retry
+
+
+def run(items, opts, http=None, limit=None, retry=False, dry_run=False, log=sys.stderr):
+    """Fetch the PDFs that the cache doesn't have yet. -> (asked, found)."""
+    http = http or A.Http(opts["delay"], opts["timeout"])
+    cache = A.read_cache(opts["cache"])
+    todo = [it for it in items if needs_lookup(cache.get(it.id), retry, opts["dir"])]
+    if limit is not None:
+        todo = todo[:limit]
+    found = 0
+    for n, it in enumerate(todo, 1):
+        if dry_run:
+            print(f"would fetch {it.id}: {it.title[:70]}", file=log)
+            continue
+        rec = look_up(it, http, opts)
+        A.append_cache(opts["cache"], rec)
+        found += rec["found"]
+        what = (rec["source"] + (f" ({rec['version']})" if rec["version"] else "") if rec["found"] else
+                "not found: " + "; ".join(rec["tried"] + rec["errors"]))
+        print(f"[{n}/{len(todo)}] {it.id}: {what}", file=log)
+    return len(todo), found
+
+
+# ---------- selection, manual additions, the missing list, text again ----------
+
+def select_by_label(cfg, items, qid, labels):
+    """The items whose result (in output.dir) answers question `qid` with one of `labels`."""
+    q = next((x for x in cfg["question"] if x["id"] == qid), None)
+    if q is None:
+        raise readers.InputError(f"no question {qid!r} in the config")
+    want, out = set(labels), []
+    for it in items:
+        r = screen.load_result(screen.result_path(cfg, it))
+        a = ((r or {}).get("answers") or {}).get(qid)
+        if want & set(export.value(a, q).split("; ")):
+            out.append(it)
+    return out
+
+
+def add_manual(item, path, opts, url="", note="", force=False):
+    """Record a PDF found by hand (or by an agent) for this item. -> (record, None) or (None, why)."""
+    data = Path(path).read_bytes()
+    ok, info, why = check_pdf(data, item.title, opts)
+    if not ok and not (force and info):
+        return None, why
+    rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": True, "source": "manual", "version": "",
+           "url": url, "landing": "", "tried": [], "errors": [], "date": datetime.now().isoformat(timespec="seconds"),
+           "note": note or "", **keep(data, info, item.id, opts)}
+    if not ok:
+        rec["note"] = (rec["note"] + "; " if rec["note"] else "") + f"kept with --force: {why}"
+    A.append_cache(opts["cache"], rec)
+    return rec, None
+
+
+def write_missing(items, opts, out_path):
+    """A CSV of the items without a PDF, for a person or an agent to look for. -> rows written."""
+    cache = A.read_cache(opts["cache"])
+    rows = 0
+    with open(out_path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(["id", "title", "year", "authors", "doi", "doi_url", "landing", "tried"])
+        for it in items:
+            rec = cache.get(it.id)
+            if rec and rec["found"] and (Path(opts["dir"]) / rec.get("file", "")).is_file():
+                continue
+            rec = rec or {}
+            w.writerow([it.id, it.title, it.year, "; ".join(it.authors[:3]), it.doi,
+                        f"https://doi.org/{it.doi}" if it.doi else "", rec.get("landing") or it.url,
+                        " | ".join(rec.get("tried", []) + rec.get("errors", [])) or "not looked up yet"])
+            rows += 1
+    return rows
+
+
+def text_again(items, opts, log=sys.stderr):
+    """Extract the text again from the PDFs already kept, with the current engine. -> files done."""
+    cache = A.read_cache(opts["cache"])
+    done = 0
+    for it in items:
+        rec = cache.get(it.id)
+        pdf = Path(opts["dir"]) / (rec or {}).get("file", "")
+        if not rec or not rec["found"] or not pdf.is_file():
+            continue
+        new = {k: v for k, v in rec.items() if k not in ("text_file", "text_chars", "text_engine", "text_error")}
+        new.update(write_text(it.id, pdf, opts), date=datetime.now().isoformat(timespec="seconds"))
+        if new.get("text_error"):
+            print(f"{it.id}: {new['text_error']}", file=log)
+        else:
+            done += 1
+        old = rec.get("text_file")
+        if old and old != new.get("text_file") and new.get("text_file"):
+            (Path(opts["dir"]) / old).unlink(missing_ok=True)  # made by the other engine
+        A.append_cache(opts["cache"], new)
+    return done
