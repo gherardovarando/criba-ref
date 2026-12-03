@@ -32,7 +32,7 @@ DEFAULTS = {
                   "min_similarity": 0.95, "delay": 1.0, "timeout": 30, "mailto": ""},
     # `criba-ref pdfs`: where to look for open-access PDFs, and where to keep them
     "pdfs": {"dir": "pdfs", "cache": "pdfs.jsonl",
-             "sources": ["listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"],
+             "sources": ["listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"],
              "min_similarity": 0.9, "delay": 1.0, "timeout": 60, "mailto": "", "max_mb": 50,
              "text": "pypdf",    # the text engine: "pypdf", "liteparse" (Markdown), or "" for no text
              "ocr": False},      # liteparse only: OCR of pages without text (slower)
@@ -108,7 +108,7 @@ def validate(cfg):
     if not 0 < float(a["min_similarity"]) <= 1:
         raise ConfigError("abstracts.min_similarity must be in (0, 1]")
     pd = cfg["pdfs"]
-    known = ("listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")  # pdfs.SOURCES
+    known = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")  # pdfs.SOURCES
     if not isinstance(pd["sources"], list) or not pd["sources"] or any(x not in known for x in pd["sources"]):
         raise ConfigError(f"pdfs.sources must be a list of {', '.join(known)}")
     if not 0 < float(pd["min_similarity"]) <= 1:

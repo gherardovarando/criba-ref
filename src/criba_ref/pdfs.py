@@ -4,9 +4,10 @@ The text comes from pypdf (plain text) or, if installed, liteparse (Markdown wit
 
 Sources are tried in order (`[pdfs] sources`), and within a source the published version comes before the
 accepted manuscript and the preprint. Only open-access copies are taken: links that the list itself gives,
-OpenAlex and Unpaywall locations marked open access, Semantic Scholar's open-access PDF, arXiv, and the
-`citation_pdf_url` of the DOI landing page when OpenAlex says the work is open access (so that a paywalled
-PDF that a university network happens to serve is never taken).
+the PMC open-access subset (found through Europe PMC), OpenAlex and Unpaywall locations marked open access,
+Semantic Scholar's open-access PDF, arXiv, and the `citation_pdf_url` of the DOI landing page when OpenAlex
+says the work is open access (so that a paywalled PDF that a university network happens to serve is never
+taken).
 
 Every download is checked before it is kept: it must be a PDF, not too large, and (with pypdf) its first
 two pages must contain the reference's title. Every lookup is kept in a cache (JSONL, one line per
@@ -31,7 +32,7 @@ from pathlib import Path
 from . import abstracts as A
 from . import export, readers, screen
 
-SOURCES = ("listed", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")
+SOURCES = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")
 VERSION_RANK = {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 2}
 SOFT = (401, 402, 403, 404, 410, 451)  # the copy is not there or not free: try the next one
 RECORD_SIMILARITY = 0.95  # a record found by title search, as in `abstracts`
@@ -133,6 +134,45 @@ def arxiv(item, http, opts, ctx):
     return out[:1]
 
 
+EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+PMC_S3 = "https://pmc-oa-opendata.s3.amazonaws.com"
+
+
+def europepmc(item, http, opts, ctx):
+    """Papers in the PMC open-access subset. Europe PMC's API finds the PMC id (by DOI, else by a close
+    title); the PDF comes from NCBI's PMC open-data bucket (public, made for downloads by programs), since
+    the PDF links of the europepmc.org and PMC web sites stop programs with a browser check."""
+    if item.doi:
+        query = f'DOI:"{item.doi}"'
+    elif item.title:
+        query = f'TITLE:"{A.query_title(item.title)}"'
+    else:
+        return []
+    data = A.get_json(http, f"{EPMC}?query={A.q(query)}&resultType=lite&format=json&pageSize=5") or {}
+    recs = (data.get("resultList") or {}).get("result") or []
+    if item.doi:
+        recs = [r for r in recs if readers.norm_doi(r.get("doi")) == item.doi]
+    else:
+        recs = [r for r in recs if matches(item, r.get("title"), str(r.get("pubYear") or ""), opts)]
+    pmcid = next((r["pmcid"] for r in recs if r.get("pmcid")), "")
+    if not pmcid:
+        ctx["why"] = "not in PMC"
+        return []
+    ctx.setdefault("landing", f"https://europepmc.org/article/PMC/{pmcid}")
+    status, body = http.get(f"{PMC_S3}/?list-type=2&prefix={A.q(pmcid + '.')}&max-keys=1000")
+    versions = sorted({int(v) for v in re.findall(rf"<Key>{pmcid}\.(\d+)/", body)}) if status == 200 else []
+    if not versions:
+        ctx["why"] = f"{pmcid} not in the PMC open-access subset"
+        return []
+    folder = f"{pmcid}.{versions[-1]}"
+    meta = A.get_json(http, f"{PMC_S3}/{folder}/{folder}.json") or {}
+    if not meta.get("is_pmc_openaccess") or not meta.get("pdf_url"):
+        ctx["why"] = f"{pmcid}: no open-access PDF"
+        return []
+    return [cand(f"{PMC_S3}/{folder}/{folder}.pdf", "acceptedVersion" if meta.get("is_manuscript") else "publishedVersion",
+                 f"https://europepmc.org/article/PMC/{pmcid}")]
+
+
 META_PDF = re.compile(r"""<meta\s[^>]*?(?:name|property)\s*=\s*["']citation_pdf_url["'][^>]*>""", re.I)
 CONTENT = re.compile(r"""content\s*=\s*["']([^"']+)["']""", re.I)
 
@@ -159,7 +199,7 @@ def landing(item, http, opts, ctx):
     return [cand(urllib.parse.urljoin(final, c.group(1).replace("&amp;", "&")), "publishedVersion", final)]
 
 
-FIND = {"listed": listed, "openalex": openalex, "unpaywall": unpaywall, "semanticscholar": semanticscholar,
+FIND = {"listed": listed, "europepmc": europepmc, "openalex": openalex, "unpaywall": unpaywall, "semanticscholar": semanticscholar,
         "arxiv": arxiv, "landing": landing}
 
 
@@ -349,10 +389,11 @@ def look_up(item, http, opts, log=None):
         except A.FetchError as e:
             rec["errors"].append(f"{name}: {e}")
             continue
+        offered = len(cands)
         cands = [c for c in cands if c["url"] not in seen]
         if not cands:
-            why = ctx.pop("why", None)
-            rec["tried"].append(f"{name}: {why or 'no open-access PDF'}")
+            why = ctx.pop("why", None) or ("only links already tried" if offered else "no open-access PDF")
+            rec["tried"].append(f"{name}: {why}")
             continue
         for c in cands:
             seen.add(c["url"])
@@ -424,13 +465,13 @@ def select_by_label(cfg, items, qid, labels):
     return out
 
 
-def add_manual(item, path, opts, url="", note="", force=False):
+def add_manual(item, path, opts, url="", note="", force=False, version=""):
     """Record a PDF found by hand (or by an agent) for this item. -> (record, None) or (None, why)."""
     data = Path(path).read_bytes()
     ok, info, why = check_pdf(data, item.title, opts)
     if not ok and not (force and info):
         return None, why
-    rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": True, "source": "manual", "version": "",
+    rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": True, "source": "manual", "version": version,
            "url": url, "landing": "", "tried": [], "errors": [], "date": datetime.now().isoformat(timespec="seconds"),
            "note": note or "", **keep(data, info, item.id, opts)}
     if not ok:

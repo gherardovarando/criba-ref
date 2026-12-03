@@ -92,10 +92,13 @@ def parser():
     pd.add_argument("--dir", help="the folder for the PDFs (overrides pdfs.dir)")
     pd.add_argument("--retry", action="store_true", help="also ask again for those not found before")
     pd.add_argument("--dry-run", action="store_true", help="list what would be fetched, ask nothing")
+    pd.add_argument("--no-lookup", action="store_true", help="ask nothing; with --missing, only write the list")
     pd.add_argument("--missing", metavar="FILE", help="write a CSV of the selected items still without a PDF")
     pd.add_argument("--add", nargs=2, metavar=("ID", "PDF"), help="record a PDF found by hand for item ID")
     pd.add_argument("--url", default="", help="with --add: where the PDF was found")
     pd.add_argument("--note", default="", help="with --add: a note for the cache")
+    pd.add_argument("--kind", choices=["published", "accepted", "preprint"],
+                    help="with --add: which version the PDF is (published, accepted manuscript, preprint)")
     pd.add_argument("--force", action="store_true", help="with --add: keep the PDF even if its title check fails")
     pd.add_argument("--text-only", action="store_true", help="only extract the text again from the PDFs kept")
     pd.add_argument("--text-engine", choices=["pypdf", "liteparse", "none"],
@@ -381,7 +384,9 @@ def cmd_pdfs(args):
             sys.exit(f"error: no item with id {args.add[0]!r}")
         if not Path(args.add[1]).is_file():
             sys.exit(f"error: no file {args.add[1]}")
-        rec, why = pdfs.add_manual(it, args.add[1], opts, url=args.url, note=args.note, force=args.force)
+        kind = {"published": "publishedVersion", "accepted": "acceptedVersion", "preprint": "submittedVersion"}
+        rec, why = pdfs.add_manual(it, args.add[1], opts, url=args.url, note=args.note, force=args.force,
+                                   version=kind.get(args.kind, ""))
         if rec is None:
             sys.exit(f"error: {args.add[1]}: {why}" + (" (use --force to keep it anyway)" if why.startswith("title") else ""))
         print(f"kept {opts['dir']}/{rec['file']} for {it.id} (title check {rec.get('title_check')})", file=sys.stderr)
@@ -404,9 +409,10 @@ def cmd_pdfs(args):
     print(f"{len(items)} items; sources {', '.join(opts['sources'])}; text {engine or 'none'}"
           + (" with OCR" if engine == "liteparse" and opts.get("ocr") else "")
           + f"; PDFs in {opts['dir']}; cache {opts['cache']}", file=sys.stderr)
-    asked, found = pdfs.run(items, opts, limit=args.limit, retry=args.retry, dry_run=args.dry_run)
-    if not args.dry_run:
-        print(f"looked for {asked}, found {found}", file=sys.stderr)
+    if not args.no_lookup:
+        asked, found = pdfs.run(items, opts, limit=args.limit, retry=args.retry, dry_run=args.dry_run)
+        if not args.dry_run:
+            print(f"looked for {asked}, found {found}", file=sys.stderr)
     if args.missing:
         n = pdfs.write_missing(items, opts, args.missing)
         print(f"wrote {args.missing}: {n} items without a PDF", file=sys.stderr)

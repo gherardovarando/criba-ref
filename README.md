@@ -136,7 +136,8 @@ criba-ref abstracts --retry                     # ask again for those not found 
 criba-ref pdfs --decision include,maybe --dry-run   # which references would be fetched
 criba-ref pdfs --decision include,maybe             # fetch them
 criba-ref pdfs --decision include,maybe --missing missing-pdfs.csv   # and list those still without a PDF
-criba-ref pdfs --add ID paper.pdf --url https://...  # record a PDF found by hand
+criba-ref pdfs --decision include,maybe --no-lookup --missing missing-pdfs.csv   # only write the list, ask nothing
+criba-ref pdfs --add ID paper.pdf --url https://... --kind published  # record a PDF found by hand
 criba-ref pdfs --retry                              # ask again for those not found before
 criba-ref pdfs --text-only                          # extract the text again from the PDFs kept
 ```
@@ -144,11 +145,12 @@ criba-ref pdfs --text-only                          # extract the text again fro
 - **Which references.** Those in `input.file`. `--decision include,maybe` keeps the ones whose result (in `output.dir`, or `-o DIR` for another model's results) has one of those labels for the question `decision` (`--question` picks another one). `--ids` and `--ids-file` choose by id.
 - **Open access only.** Sources, tried in order until one gives a PDF that passes the checks (`[pdfs] sources`, or `--sources`):
   1. `listed`: a link to the PDF in the list itself (a `pdf`, `pdf_url` or `fulltext url` column, `L1` in RIS, `pdf` in BibTeX);
-  2. `openalex`: the locations OpenAlex marks as open access, the published version first, then the accepted manuscript, then the preprint;
-  3. `unpaywall`: the same from Unpaywall. Unpaywall needs a contact address in every request, so **it is disabled unless you set `[pdfs] mailto`** (criba-ref never sends an address you did not set). Setting it is recommended: Unpaywall is the main index of open-access copies, and it often finds repository and author copies that the other sources miss;
-  4. `semanticscholar`: its open-access PDF;
-  5. `arxiv`: by an arXiv DOI or a close title match (a preprint);
-  6. `landing`: the `citation_pdf_url` of the DOI landing page, **only when OpenAlex says the work is open access**, so a paywalled PDF that a university network happens to serve is never taken.
+  2. `europepmc`: papers in the PMC open-access subset (life sciences, medicine, agriculture), published version or accepted manuscript. [Europe PMC](https://europepmc.org)'s API finds the PMC id (by DOI, else by title); the PDF comes from NCBI's [PMC open-data bucket](https://pmc.ncbi.nlm.nih.gov/tools/pmcaws/) on AWS, which is public and made for programs (the PDF links of the PMC and Europe PMC web sites stop programs with a browser check). No key or address is needed;
+  3. `openalex`: the locations OpenAlex marks as open access, the published version first, then the accepted manuscript, then the preprint;
+  4. `unpaywall`: the same from Unpaywall. Unpaywall needs a contact address in every request, so **it is disabled unless you set `[pdfs] mailto`** (criba-ref never sends an address you did not set). Setting it is recommended: Unpaywall is the main index of open-access copies, and it often finds repository and author copies that the other sources miss;
+  5. `semanticscholar`: its open-access PDF (without `S2_API_KEY` it often answers "too many requests");
+  6. `arxiv`: by an arXiv DOI or a close title match (a preprint);
+  7. `landing`: the `citation_pdf_url` of the DOI landing page, **only when OpenAlex says the work is open access**, so a paywalled PDF that a university network happens to serve is never taken.
 - **Checks.** A download is kept only when it is a PDF, smaller than `max_mb`, and (with `pypdf`) its first two pages contain the reference's title (similarity ≥ `min_similarity`, 0.9, ignoring case, accents, punctuation, line breaks and hyphenation). A file that fails is not kept and the next source is tried. Without pypdf the file is kept unchecked: install it with `.venv/bin/pip install -e '.[pdf]'`.
 - **Files.** `<id>.pdf` and its text in `[pdfs] dir`. Put that folder outside git if the PDFs are many or large; only the cache needs to be in the repository.
 - **Text engine** (`[pdfs] text`, or `--text-engine`):
@@ -159,6 +161,7 @@ criba-ref pdfs --text-only                          # extract the text again fro
   `--text-only` makes the text again with the current engine and removes the file made by the other one. The cache notes which engine (and version) made each text, and `text_error` when it failed (the PDF is kept).
 - **Cache.** Every lookup is kept in `pdfs.jsonl` (`[pdfs] cache`), one line per reference (the last one counts): found or not, the source, the version, the link, the landing page, the file, its size, SHA-256, pages and title check, the number of characters of text, what each source said, and the date. A reference is not asked again once found (unless its file is gone) or tried everywhere without errors; network errors and rate limits are tried again on the next run.
 - **What is not found.** `--missing FILE` writes a CSV of the selected references without a PDF, with the DOI link, the landing page and what each source said. A person or an agent can look for them; `--add ID FILE` checks a PDF found that way (`--force` keeps it even if the title check fails), copies it into the folder and records it as `manual`, with `--url` and `--note`.
+- **An agent for the rest.** The skill [`skills/find-pdfs`](skills/find-pdfs/SKILL.md) tells an agent (e.g. Claude Code) how to look on the web for legal open-access copies of the references in `missing-pdfs.csv`: author pages, repositories, preprint servers. It records each one with `--add` and logs every attempt in `find-pdfs-log.csv`. It never uses shadow libraries, logins or ways around a site's refusal. To use it with Claude Code, link it into your skills: `ln -s "$PWD/skills/find-pdfs" ~/.claude/skills/find-pdfs`, then ask "find the missing PDFs in <project folder>".
 - **Text quality.** Some fonts map their ligatures (ff, fi) to private-use characters, so both engines give `E\uE004ect` for `Effect`: readable, but worth knowing before searching the text. liteparse also turns some lines into headings that are not (running titles, author lines, paragraphs that start in bold).
 
 ## The config
@@ -338,7 +341,7 @@ With `criba-ref pdfs`, the titles and DOIs of the selected references are sent t
 - Stratified samples for the expert sheet (more likely includes, with weights to keep recall unbiased).
 - A back-end for OpenAI-compatible servers.
 - Screening the full text kept by `pdfs` (now the model reads only the title and abstract).
-- Europe PMC as a source of PDFs; mapping the private-use ligature characters back to ff, fi, fl.
+- Mapping the private-use ligature characters back to ff, fi, fl.
 - Running several references at once with `run` (it asks one at a time; `batch` sends them all at once, but only to the Anthropic API).
 - Several experts on one computer: the labelling page keeps its answers in the browser per sheet, not per person, so two people in the same browser overwrite each other. Use separate browsers or computers.
 - A consensus of several experts as the reference in `compare` (now it compares each expert with each model and with the others).

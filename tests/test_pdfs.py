@@ -190,8 +190,11 @@ def test_add_missing_and_text_again(tmp_path):
     good, wrong = tmp_path / "good.pdf", tmp_path / "wrong.pdf"
     good.write_bytes(GOOD)
     wrong.write_bytes(WRONG)
-    rec, why = pdfs.add_manual(items[0], good, o, url="https://somewhere.example/a.pdf", note="by hand")
+    rec, why = pdfs.add_manual(items[0], good, o, url="https://somewhere.example/a.pdf", note="by hand",
+                               version="acceptedVersion")
     assert rec["source"] == "manual" and rec["url"].endswith("a.pdf") and why is None
+    assert rec["version"] == "acceptedVersion"
+    assert rec["version"] == "acceptedVersion"
     assert pdfs.add_manual(items[0], wrong, o)[0] is None
     out = tmp_path / "missing.csv"
     assert pdfs.write_missing(items, o, out) == 1
@@ -257,3 +260,46 @@ def test_liteparse_engine_and_switch(tmp_path):
     bad = tmp_path / "pdfs" / "bad.pdf"
     bad.write_bytes(b"%PDF-1.4 broken")
     assert pdfs.write_text("bad", bad, lp)["text_error"].startswith("liteparse: ")
+
+
+def test_europepmc(tmp_path):
+    o = opts(tmp_path, sources=("listed", "europepmc", "openalex"))
+    search = {"resultList": {"result": [{"doi": "10.9/other", "pmcid": "PMC1"},
+                                        {"doi": "10.1/x", "pmcid": "PMC42", "title": TITLE, "pubYear": "2025"}]}}
+    listing = ("<ListBucketResult><Contents><Key>PMC42.1/PMC42.1.pdf</Key></Contents>"
+               "<Contents><Key>PMC42.2/PMC42.2.json</Key></Contents><Contents><Key>PMC42.2/PMC42.2.pdf</Key>"
+               "</Contents></ListBucketResult>")
+    meta = {"pmcid": "PMC42", "is_pmc_openaccess": True, "is_manuscript": True,
+            "pdf_url": "s3://pmc-oa-opendata/PMC42.2/PMC42.2.pdf?md5=x"}
+    http = FakeHttp({"europepmc/webservices": search, "list-type=2": listing, "PMC42.2/PMC42.2.json": meta,
+                     "PMC42.2/PMC42.2.pdf": GOOD})
+    rec = pdfs.look_up(item(doi="10.1/x"), http, o)
+    assert rec["found"] and rec["source"] == "europepmc" and rec["version"] == "acceptedVersion"
+    assert rec["url"] == "https://pmc-oa-opendata.s3.amazonaws.com/PMC42.2/PMC42.2.pdf"  # the latest version
+    assert "prefix=PMC42." in http.asked[1] and not any("openalex" in u for u in http.asked)
+    closed = FakeHttp({"europepmc/webservices": search, "list-type=2": "<ListBucketResult/>"})
+    rec = pdfs.look_up(item(doi="10.1/x"), closed, opts(tmp_path, sources=("europepmc",)))
+    assert not rec["found"] and rec["tried"] == ["europepmc: PMC42 not in the PMC open-access subset"]
+    none = FakeHttp({"europepmc/webservices": {"resultList": {"result": []}}})
+    rec = pdfs.look_up(item(doi="10.1/x"), none, opts(tmp_path, sources=("europepmc",)))
+    assert rec["tried"] == ["europepmc: not in PMC"]
+
+
+def test_links_already_tried_are_said_so(tmp_path):
+    o = opts(tmp_path, sources=("openalex", "unpaywall"), mailto="me@example.org")
+    locs = [{"is_oa": True, "pdf_url": "https://repo.example/a.pdf", "version": "publishedVersion"}]
+    up = {"best_oa_location": {"url_for_pdf": "https://repo.example/a.pdf", "version": "publishedVersion"}}
+    http = FakeHttp({"api.openalex.org": oa(locs), "api.unpaywall.org": up, "a.pdf": 403})
+    rec = pdfs.look_up(item(doi="10.1/x"), http, o)
+    assert rec["tried"][-1] == "unpaywall: only links already tried"
+
+
+def test_cli_no_lookup_only_writes_the_list(tmp_path, monkeypatch):
+    (tmp_path / "refs.csv").write_text(f"id,title,year,doi\na,{TITLE},2025,10.1/a\n")
+    (tmp_path / "criba-ref.toml").write_text(
+        '[input]\nfile = "refs.csv"\n[pdfs]\ntext = ""\n'
+        '[[question]]\nid = "decision"\nask = "?"\nlabels = ["include", "exclude"]\n')
+    monkeypatch.setattr(pdfs, "run", lambda *a, **k: pytest.fail("no lookup was asked for"))
+    out = tmp_path / "missing.csv"
+    cli.main(["pdfs", "-c", str(tmp_path), "--no-lookup", "--missing", str(out)])
+    assert list(csv.DictReader(out.open()))[0]["id"] == "10.1/a"
