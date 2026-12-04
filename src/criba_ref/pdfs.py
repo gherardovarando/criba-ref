@@ -5,7 +5,8 @@ The text comes from pypdf (plain text) or, if installed, liteparse (Markdown wit
 Sources are tried in order (`[pdfs] sources`), and within a source the published version comes before the
 accepted manuscript and the preprint. Only open-access copies are taken: links that the list itself gives,
 the PMC open-access subset (found through Europe PMC), OpenAlex and Unpaywall locations marked open access,
-Semantic Scholar's open-access PDF, arXiv, and the `citation_pdf_url` of the DOI landing page when OpenAlex
+Semantic Scholar's open-access PDF, arXiv, preprints on bioRxiv, medRxiv, EarthArXiv and EcoEvoRxiv
+(through Crossref), and the `citation_pdf_url` of the DOI landing page when OpenAlex
 says the work is open access (so that a paywalled PDF that a university network happens to serve is never
 taken).
 
@@ -20,6 +21,7 @@ Unpaywall needs a contact address in every request: it is used only when `[pdfs]
 import csv
 import difflib
 import hashlib
+import html
 import io
 import logging
 import os
@@ -32,7 +34,7 @@ from pathlib import Path
 from . import abstracts as A
 from . import export, readers, screen
 
-SOURCES = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")
+SOURCES = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "preprints", "landing")
 VERSION_RANK = {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 2}
 SOFT = (401, 402, 403, 404, 410, 451)  # the copy is not there or not free: try the next one
 RECORD_SIMILARITY = 0.95  # a record found by title search, as in `abstracts`
@@ -40,8 +42,9 @@ RECORD_SIMILARITY = 0.95  # a record found by title search, as in `abstracts`
 
 # ---------- candidates: each source returns [{url, version, landing}] ----------
 
-def cand(url, version="", landing=""):
-    return {"url": url, "version": version or "", "landing": landing or ""}
+def cand(url, version="", landing="", title=""):
+    """title: the title to look for in the PDF when it is not the reference's (a linked preprint's own title)."""
+    return {"url": url, "version": version or "", "landing": landing or "", "title": title or ""}
 
 
 def is_web(url):
@@ -141,20 +144,24 @@ PMC_S3 = "https://pmc-oa-opendata.s3.amazonaws.com"
 def europepmc(item, http, opts, ctx):
     """Papers in the PMC open-access subset. Europe PMC's API finds the PMC id (by DOI, else by a close
     title); the PDF comes from NCBI's PMC open-data bucket (public, made for downloads by programs), since
-    the PDF links of the europepmc.org and PMC web sites stop programs with a browser check."""
+    the PDF links of the europepmc.org and PMC web sites stop programs with a browser check.
+    Some PMC records carry no DOI, so a DOI that finds nothing is followed by a title search, which
+    accepts only records with the same DOI or none."""
+    def search(query):
+        data = A.get_json(http, f"{EPMC}?query={A.q(query)}&resultType=lite&format=json&pageSize=5") or {}
+        return (data.get("resultList") or {}).get("result") or []
+
+    pmcid = ""
     if item.doi:
-        query = f'DOI:"{item.doi}"'
-    elif item.title:
-        query = f'TITLE:"{A.query_title(item.title)}"'
-    else:
+        recs = [r for r in search(f'DOI:"{item.doi}"') if readers.norm_doi(r.get("doi")) == item.doi]
+        pmcid = next((r["pmcid"] for r in recs if r.get("pmcid")), "")
+    if not pmcid and item.title:
+        recs = [r for r in search(f'TITLE:"{A.query_title(item.title)}"')
+                if readers.norm_doi(r.get("doi")) in ("", item.doi)
+                and matches(item, r.get("title"), str(r.get("pubYear") or ""), opts)]
+        pmcid = next((r["pmcid"] for r in recs if r.get("pmcid")), "")
+    if not item.doi and not item.title:
         return []
-    data = A.get_json(http, f"{EPMC}?query={A.q(query)}&resultType=lite&format=json&pageSize=5") or {}
-    recs = (data.get("resultList") or {}).get("result") or []
-    if item.doi:
-        recs = [r for r in recs if readers.norm_doi(r.get("doi")) == item.doi]
-    else:
-        recs = [r for r in recs if matches(item, r.get("title"), str(r.get("pubYear") or ""), opts)]
-    pmcid = next((r["pmcid"] for r in recs if r.get("pmcid")), "")
     if not pmcid:
         ctx["why"] = "not in PMC"
         return []
@@ -173,6 +180,7 @@ def europepmc(item, http, opts, ctx):
                  f"https://europepmc.org/article/PMC/{pmcid}")]
 
 
+META_TITLE = re.compile(r"""<meta\s[^>]*?name\s*=\s*["']citation_title["'][^>]*>""", re.I)
 META_PDF = re.compile(r"""<meta\s[^>]*?(?:name|property)\s*=\s*["']citation_pdf_url["'][^>]*>""", re.I)
 CONTENT = re.compile(r"""content\s*=\s*["']([^"']+)["']""", re.I)
 
@@ -199,8 +207,74 @@ def landing(item, http, opts, ctx):
     return [cand(urllib.parse.urljoin(final, c.group(1).replace("&amp;", "&")), "publishedVersion", final)]
 
 
+CROSSREF = "https://api.crossref.org/works"
+PREPRINT_SERVERS = {"10.1101": "bioRxiv/medRxiv", "10.31223": "EarthArXiv", "10.32942": "EcoEvoRxiv"}  # DOI prefixes
+
+
+def years_close(a, b, gap=3):
+    """A preprint may come out a few years before the paper. Unknown years don't exclude."""
+    a, b = str(a or "")[:4], str(b or "")[:4]
+    return not (a.isdigit() and b.isdigit()) or abs(int(a) - int(b)) <= gap
+
+
+def preprint_pdf(doi, http):
+    """The PDF link of a preprint on one of PREPRINT_SERVERS, or "" (with the landing page)."""
+    if doi.startswith("10.1101/"):
+        for server in ("biorxiv", "medrxiv"):  # bioRxiv's API: the latest version of the preprint
+            data = A.get_json(http, f"https://api.biorxiv.org/details/{server}/{doi}") or {}
+            versions = [c for c in data.get("collection") or [] if c.get("version")]
+            if versions:
+                v = max(int(c["version"]) for c in versions)
+                site = f"https://www.{server}.org/content/{doi}v{v}"
+                title = next((c.get("title") or "" for c in versions if int(c["version"]) == v), "")
+                return f"{site}.full.pdf", site, title
+        return "", "", ""
+    status, body, final, _ = http.request(f"https://doi.org/{doi}", soft=SOFT, max_bytes=5_000_000)  # Janeway
+    page = body.decode("utf-8", errors="replace") if status == 200 else ""
+    m, t = META_PDF.search(page), META_TITLE.search(page)
+    c, ct = (CONTENT.search(m.group(0)) if m else None), (CONTENT.search(t.group(0)) if t else None)
+    title = html.unescape(ct.group(1)) if ct else ""
+    return (urllib.parse.urljoin(final, c.group(1).replace("&amp;", "&")), final, title) if c else ("", final, "")
+
+
+def preprints(item, http, opts, ctx):
+    """A preprint on bioRxiv, medRxiv, EarthArXiv or EcoEvoRxiv: the one that Crossref links to the paper
+    (`has-preprint`), else one found by a close title among the preprints of these servers."""
+    servers = tuple(opts.get("preprint_servers") or PREPRINT_SERVERS)
+    on_server = lambda d: d.split("/", 1)[0] in servers
+    dois, linked_dois = [], set()
+    if item.doi and on_server(item.doi):
+        dois = [item.doi]  # the reference is itself a preprint
+    elif item.doi:
+        work = (A.get_json(http, f"{CROSSREF}/{A.q(item.doi)}") or {}).get("message") or {}
+        dois = [readers.norm_doi(r.get("id")) for r in (work.get("relation") or {}).get("has-preprint") or []
+                if r.get("id-type") == "doi"]
+        dois = [d for d in dois if d and on_server(d)]
+        linked_dois = set(dois)  # linked by the publisher: check the PDF for the preprint's own title
+    if not dois and item.title:
+        flt = ",".join(["type:posted-content"] + [f"prefix:{p}" for p in servers])
+        data = A.get_json(http, f"{CROSSREF}?query.bibliographic={A.q(A.query_title(item.title))}"
+                                f"&filter={flt}&rows=5&select=DOI,title,issued,relation") or {}
+        for w in (data.get("message") or {}).get("items") or []:
+            year = str(((w.get("issued") or {}).get("date-parts") or [[""]])[0][0] or "")
+            title = re.sub(r"<[^>]+>", "", " ".join(w.get("title") or []))
+            linked = [readers.norm_doi(r.get("id")) for r in (w.get("relation") or {}).get("is-preprint-of") or []]
+            if item.doi and linked and item.doi not in linked:
+                continue  # the preprint of another paper
+            if A.similarity(item.title, title) >= RECORD_SIMILARITY and years_close(item.year, year):
+                dois.append(readers.norm_doi(w.get("DOI")))
+    out = []
+    for doi in dict.fromkeys(d for d in dois if d):
+        url, land, title = preprint_pdf(doi, http)
+        if url:
+            out.append(cand(url, "submittedVersion", land, title if doi in linked_dois else ""))
+    if not out:
+        ctx["why"] = "no preprint found" if not dois else f"no PDF link for {', '.join(dois)}"
+    return out[:2]
+
+
 FIND = {"listed": listed, "europepmc": europepmc, "openalex": openalex, "unpaywall": unpaywall, "semanticscholar": semanticscholar,
-        "arxiv": arxiv, "landing": landing}
+        "arxiv": arxiv, "preprints": preprints, "landing": landing}
 
 
 # ---------- checks ----------
@@ -405,10 +479,12 @@ def look_up(item, http, opts, log=None):
             if status != 200:
                 rec["tried"].append(f"{name}: {c['url']}: HTTP {status}")
                 continue
-            ok, info, why = check_pdf(data, item.title, opts)
+            ok, info, why = check_pdf(data, c.get("title") or item.title, opts)
             if not ok:
                 rec["tried"].append(f"{name}: {c['url']}: {why}")
                 continue
+            if c.get("title"):
+                rec["checked_title"] = c["title"]
             rec.update(found=True, source=name, version=c["version"], url=c["url"],
                        landing=c["landing"] or ctx.get("landing", ""), **keep(data, info, item.id, opts))
             if final != c["url"]:

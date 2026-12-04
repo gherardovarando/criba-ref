@@ -32,8 +32,9 @@ DEFAULTS = {
                   "min_similarity": 0.95, "delay": 1.0, "timeout": 30, "mailto": ""},
     # `criba-ref pdfs`: where to look for open-access PDFs, and where to keep them
     "pdfs": {"dir": "pdfs", "cache": "pdfs.jsonl",
-             "sources": ["listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"],
+             "sources": ["listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "preprints", "landing"],
              "min_similarity": 0.9, "delay": 1.0, "timeout": 60, "mailto": "", "max_mb": 50,
+             "preprint_servers": ["10.1101", "10.31223", "10.32942"],  # DOI prefixes: bioRxiv/medRxiv, EarthArXiv, EcoEvoRxiv
              "text": "pypdf",    # the text engine: "pypdf", "liteparse" (Markdown), or "" for no text
              "ocr": False},      # liteparse only: OCR of pages without text (slower)
     "question": [],
@@ -108,7 +109,7 @@ def validate(cfg):
     if not 0 < float(a["min_similarity"]) <= 1:
         raise ConfigError("abstracts.min_similarity must be in (0, 1]")
     pd = cfg["pdfs"]
-    known = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing")  # pdfs.SOURCES
+    known = ("listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "preprints", "landing")  # pdfs.SOURCES
     if not isinstance(pd["sources"], list) or not pd["sources"] or any(x not in known for x in pd["sources"]):
         raise ConfigError(f"pdfs.sources must be a list of {', '.join(known)}")
     if not 0 < float(pd["min_similarity"]) <= 1:
@@ -117,6 +118,9 @@ def validate(cfg):
         raise ConfigError(f"pdfs.text must be \"pypdf\", \"liteparse\" or \"\" (no text), not {pd['text']!r}")
     if not float(pd["max_mb"]) > 0:
         raise ConfigError("pdfs.max_mb must be positive")
+    ps = pd["preprint_servers"]
+    if not isinstance(ps, list) or not all(isinstance(x, str) and x.startswith("10.") for x in ps):
+        raise ConfigError("pdfs.preprint_servers must be a list of DOI prefixes, like [\"10.1101\"]")
     qs = cfg["question"]
     if not qs:
         raise ConfigError("no [[question]] in the config: add at least one")

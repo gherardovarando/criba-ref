@@ -77,7 +77,8 @@ delay = 1.0                  # seconds between requests to the same site
 [pdfs]                       # `criba-ref pdfs`: open-access PDFs (and their text) for a full-text screening
 dir = "pdfs"                 # where the PDFs go: can be outside the repository, e.g. "~/Documents/review-pdfs"
 cache = "pdfs.jsonl"         # every lookup, with its source, link, version and SHA-256
-sources = ["listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "landing"]
+sources = ["listed", "europepmc", "openalex", "unpaywall", "semanticscholar", "arxiv", "preprints", "landing"]
+# preprint_servers = ["10.1101", "10.31223", "10.32942"]  # DOI prefixes of bioRxiv/medRxiv, EarthArXiv, EcoEvoRxiv
 min_similarity = 0.9         # how close the title on the first pages must be
 max_mb = 50
 text = "pypdf"               # the text engine: "pypdf" (plain text), "liteparse" (Markdown; pip install liteparse), "" (none)

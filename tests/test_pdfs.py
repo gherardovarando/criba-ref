@@ -285,6 +285,20 @@ def test_europepmc(tmp_path):
     assert rec["tried"] == ["europepmc: not in PMC"]
 
 
+def test_europepmc_title_when_the_record_has_no_doi(tmp_path):
+    o = opts(tmp_path, sources=("europepmc",))
+    by_doi = {"resultList": {"result": []}}
+    by_title = {"resultList": {"result": [{"pmcid": "PMC7", "title": "Another Paper", "pubYear": "2025"},
+                                          {"doi": "10.9/other", "pmcid": "PMC8", "title": TITLE, "pubYear": "2025"},
+                                          {"pmcid": "PMC9", "title": TITLE, "pubYear": "2025"}]}}
+    listing = "<ListBucketResult><Contents><Key>PMC9.1/PMC9.1.pdf</Key></Contents></ListBucketResult>"
+    meta = {"is_pmc_openaccess": True, "is_manuscript": False, "pdf_url": "s3://x"}
+    http = FakeHttp({"DOI%3A": by_doi, "TITLE%3A": by_title, "list-type=2": listing, "PMC9.1/PMC9.1.json": meta,
+                     "PMC9.1/PMC9.1.pdf": GOOD})
+    rec = pdfs.look_up(item(doi="10.1/x"), http, o)
+    assert rec["found"] and rec["url"].endswith("PMC9.1/PMC9.1.pdf") and rec["version"] == "publishedVersion"
+
+
 def test_links_already_tried_are_said_so(tmp_path):
     o = opts(tmp_path, sources=("openalex", "unpaywall"), mailto="me@example.org")
     locs = [{"is_oa": True, "pdf_url": "https://repo.example/a.pdf", "version": "publishedVersion"}]
@@ -303,3 +317,46 @@ def test_cli_no_lookup_only_writes_the_list(tmp_path, monkeypatch):
     out = tmp_path / "missing.csv"
     cli.main(["pdfs", "-c", str(tmp_path), "--no-lookup", "--missing", str(out)])
     assert list(csv.DictReader(out.open()))[0]["id"] == "10.1/a"
+
+
+def test_preprints_linked_in_crossref(tmp_path):
+    o = opts(tmp_path, sources=("preprints",))
+    work = {"message": {"relation": {"has-preprint": [{"id-type": "doi", "id": "10.1101/123"},
+                                                      {"id-type": "doi", "id": "10.5555/elsewhere"}]}}}
+    details = {"collection": [{"doi": "10.1101/123", "version": "1"}, {"doi": "10.1101/123", "version": "2"}]}
+    http = FakeHttp({"api.crossref.org/works/10.1": work, "api.biorxiv.org/details/biorxiv/10.1101/123": details,
+                     "biorxiv.org/content/10.1101/123v2.full.pdf": GOOD})
+    rec = pdfs.look_up(item(doi="10.1/x"), http, o)
+    assert rec["found"] and rec["source"] == "preprints" and rec["version"] == "submittedVersion"
+    assert rec["url"] == "https://www.biorxiv.org/content/10.1101/123v2.full.pdf"
+    assert not any("elsewhere" in u for u in http.asked)
+
+
+def test_preprints_by_title_on_janeway(tmp_path):
+    o = opts(tmp_path, sources=("preprints",), preprint_servers=["10.31223", "10.32942"])
+    found = {"message": {"items": [
+        {"DOI": "10.32942/X1", "title": [TITLE], "issued": {"date-parts": [[2024]]},
+         "relation": {"is-preprint-of": [{"id-type": "doi", "id": "10.9/another"}]}},  # another paper's preprint
+        {"DOI": "10.32942/X2", "title": ["A <i>Made-up</i> Paper on Causal Estimation of Effects"],
+         "issued": {"date-parts": [[2024]]}},
+        {"DOI": "10.32942/X3", "title": [TITLE], "issued": {"date-parts": [[2015]]}}]}}  # too old
+    page = '<html><meta name="citation_pdf_url" content="/repository/object/7/download/9/"></html>'
+    http = FakeHttp({"api.crossref.org/works/10.1": {"message": {}}, "query.bibliographic": found,
+                     "doi.org/10.32942/x2": page, "/download/9/": GOOD})
+    rec = pdfs.look_up(item(doi="10.1/x"), http, o)
+    assert rec["found"] and rec["url"] == "https://doi.org/repository/object/7/download/9/"
+    assert "prefix:10.31223,prefix:10.32942" in next(u for u in http.asked if "query.bibliographic" in u)
+    assert not any("x1" in u.lower() or "x3" in u.lower() for u in http.asked if "doi.org/" in u)
+    nothing = FakeHttp({"api.crossref.org/works/10.1": {"message": {}}, "query.bibliographic": {"message": {"items": []}}})
+    rec = pdfs.look_up(item(doi="10.1/x"), nothing, o)
+    assert rec["tried"] == ["preprints: no preprint found"]
+
+
+def test_linked_preprint_checked_against_its_own_title(tmp_path):
+    o = opts(tmp_path, sources=("preprints",))
+    work = {"message": {"relation": {"has-preprint": [{"id-type": "doi", "id": "10.1101/123"}]}}}
+    details = {"collection": [{"doi": "10.1101/123", "version": "1", "title": TITLE}]}
+    http = FakeHttp({"api.crossref.org/works/10.1": work, "api.biorxiv.org/details/biorxiv/10.1101/123": details,
+                     "123v1.full.pdf": GOOD})
+    rec = pdfs.look_up(item(doi="10.1/x", title="The Published Paper Got a Much Longer and Different Title"), http, o)
+    assert rec["found"] and rec["checked_title"] == TITLE

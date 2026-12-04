@@ -5,7 +5,7 @@ description: Find legal open-access PDFs, on the web, of the references that `cr
 
 # Find the missing PDFs
 
-`criba-ref pdfs` asks APIs (OpenAlex, Unpaywall, Europe PMC, Semantic Scholar, arXiv, DOI landing pages)
+`criba-ref pdfs` asks APIs (OpenAlex, Unpaywall, Europe PMC, Semantic Scholar, arXiv, bioRxiv/medRxiv/EarthArXiv/EcoEvoRxiv preprints, DOI landing pages)
 for open-access copies. This skill is the next step: search the web, like a person would, for copies the
 APIs don't know about, and record what you find so the screening stays reproducible.
 
