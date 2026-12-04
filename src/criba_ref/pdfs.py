@@ -19,6 +19,7 @@ outside the git repository.
 Unpaywall needs a contact address in every request: it is used only when `[pdfs] mailto` is set.
 """
 import csv
+import dataclasses
 import difflib
 import hashlib
 import html
@@ -328,8 +329,19 @@ def page_text(reader, pages):
     return out
 
 
-def check_pdf(data, title, opts):
-    """-> (ok, info, why). info has bytes, sha256, pages, title_check, and the reader to extract text."""
+def doi_on(text, doi):
+    """Whether the DOI is printed in the text (any case; it may be broken across lines), and not as the
+    start of a longer DOI."""
+    if not doi:
+        return False
+    pattern = r"\s*".join(map(re.escape, doi)) + r"(?![\w/-])(?!\.\w)"
+    return re.search(pattern, text, re.I) is not None
+
+
+def check_pdf(data, title, opts, doi=""):
+    """-> (ok, info, why). info has bytes, sha256, pages, title_check, and the reader to extract text.
+    A PDF whose first pages carry the reference's DOI passes even when the title is not found there
+    (a paper in another language than its listed title, a changed title)."""
     head = data[:1024].lstrip()
     if not head.startswith(b"%PDF"):
         return False, {}, "not a PDF"
@@ -350,7 +362,9 @@ def check_pdf(data, title, opts):
         score = title_score(title, first)
         info["title_check"] = round(score, 3)
         if score < opts["min_similarity"]:
-            return False, info, f"title not on the first pages ({score:.2f})"
+            if not doi_on(first, doi):
+                return False, info, f"title not on the first pages ({score:.2f})"
+            info["doi_check"] = True  # the title is not there, but the DOI is
     else:
         info["title_check"] = "unchecked (no title)"
     info["_reader"] = reader
@@ -451,11 +465,32 @@ def keep(data, info, item_id, opts):
 
 # ---------- lookup ----------
 
+def title_by_doi(item, http, opts, ctx):
+    """The title of a reference that has only a DOI, from OpenAlex, else Crossref."""
+    work = oa_work(item, http, opts, ctx) or {}
+    title, source = work.get("title") or "", "openalex"
+    if not title:
+        msg = (A.get_json(http, f"{CROSSREF}/{A.q(item.doi)}") or {}).get("message") or {}
+        title, source = re.sub(r"<[^>]+>", "", " ".join(msg.get("title") or [])).strip(), "crossref"
+    if title:
+        ctx["title_from"] = source
+        item = dataclasses.replace(item, title=title)
+    return item
+
+
 def look_up(item, http, opts, log=None):
     """Try the sources in order until a copy passes the checks. -> a cache record."""
+    ctx = {}
+    if not item.title and item.doi:  # a reference with only a DOI: take its title from OpenAlex or Crossref
+        item = title_by_doi(item, http, opts, ctx)
     rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": False, "tried": [], "errors": [],
            "date": datetime.now().isoformat(timespec="seconds")}
-    ctx, seen = {}, set()
+    if not item.title:
+        rec["tried"].append("no title: the PDF can't be checked")
+        return rec
+    if ctx.get("title_from"):
+        rec["title_from"] = ctx["title_from"]
+    seen = set()
     max_bytes = int(opts["max_mb"] * 1_000_000)
     for name in opts["sources"]:
         try:
@@ -479,7 +514,8 @@ def look_up(item, http, opts, log=None):
             if status != 200:
                 rec["tried"].append(f"{name}: {c['url']}: HTTP {status}")
                 continue
-            ok, info, why = check_pdf(data, c.get("title") or item.title, opts)
+            ok, info, why = check_pdf(data, c.get("title") or item.title, opts,
+                                      "" if c.get("title") else item.doi)
             if not ok:
                 rec["tried"].append(f"{name}: {c['url']}: {why}")
                 continue
@@ -544,7 +580,9 @@ def select_by_label(cfg, items, qid, labels):
 def add_manual(item, path, opts, url="", note="", force=False, version=""):
     """Record a PDF found by hand (or by an agent) for this item. -> (record, None) or (None, why)."""
     data = Path(path).read_bytes()
-    ok, info, why = check_pdf(data, item.title, opts)
+    if not item.title:  # a reference with only a DOI: the title looked up before
+        item = dataclasses.replace(item, title=(A.read_cache(opts["cache"]).get(item.id) or {}).get("title") or "")
+    ok, info, why = check_pdf(data, item.title, opts, item.doi)
     if not ok and not (force and info):
         return None, why
     rec = {"id": item.id, "title": item.title, "doi": item.doi, "found": True, "source": "manual", "version": version,
@@ -568,7 +606,7 @@ def write_missing(items, opts, out_path):
             if rec and rec["found"] and (Path(opts["dir"]) / rec.get("file", "")).is_file():
                 continue
             rec = rec or {}
-            w.writerow([it.id, it.title, it.year, "; ".join(it.authors[:3]), it.doi,
+            w.writerow([it.id, it.title or rec.get("title", ""), it.year, "; ".join(it.authors[:3]), it.doi,
                         f"https://doi.org/{it.doi}" if it.doi else "", rec.get("landing") or it.url,
                         " | ".join(rec.get("tried", []) + rec.get("errors", [])) or "not looked up yet"])
             rows += 1

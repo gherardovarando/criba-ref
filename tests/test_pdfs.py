@@ -360,3 +360,31 @@ def test_linked_preprint_checked_against_its_own_title(tmp_path):
                      "123v1.full.pdf": GOOD})
     rec = pdfs.look_up(item(doi="10.1/x", title="The Published Paper Got a Much Longer and Different Title"), http, o)
     assert rec["found"] and rec["checked_title"] == TITLE
+
+
+def test_doi_only_reference_gets_its_title(tmp_path):
+    o = opts(tmp_path, sources=("openalex",))
+    loc = {"is_oa": True, "pdf_url": "https://repo.example/x.pdf", "version": "publishedVersion"}
+    http = FakeHttp({"api.openalex.org/works/doi:": oa([loc]), "repo.example/x.pdf": GOOD})
+    rec = pdfs.look_up(readers.Item(id="p1", doi="10.1/x"), http, o)
+    assert rec["found"] and rec["title"] == TITLE and rec["title_from"] == "openalex"
+    nothing = FakeHttp({"api.openalex.org": 404, "api.crossref.org": 404})
+    rec = pdfs.look_up(readers.Item(id="p2", doi="10.1/y"), nothing, o)
+    assert not rec["found"] and rec["tried"] == ["no title: the PDF can't be checked"]
+
+
+def test_read_items_keeps_doi_only_rows_for_pdfs(tmp_path):
+    f = tmp_path / "l.csv"
+    f.write_text("id,title,doi\na,,10.1/x\nb,,\n")
+    assert [i.id for i in readers.read_items(f)[0]] == []
+    assert [i.id for i in readers.read_items(f, keep_doi_only=True)[0]] == ["10.1/x"]
+
+
+def test_check_pdf_accepts_the_doi_on_the_first_page(tmp_path):
+    o = opts(tmp_path)
+    other_language = make_pdf(["Titulo en otro idioma", "DOI: https://doi.org/10.1/X-y.12"])
+    assert not pdfs.check_pdf(other_language, TITLE, o)[0]
+    ok, info, _ = pdfs.check_pdf(other_language, TITLE, o, doi="10.1/x-y.12")
+    assert ok and info["doi_check"] and info["title_check"] < 0.9
+    assert not pdfs.check_pdf(other_language, TITLE, o, doi="10.1/x-y.1")[0]  # a prefix of another DOI
+    assert pdfs.doi_on("DOI: 10.36495/2312-\n0614.2024.2.21-28. Next", "10.36495/2312-0614.2024.2.21-28")

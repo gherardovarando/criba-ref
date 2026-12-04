@@ -257,8 +257,10 @@ def parse_bib(text):
 
 # ---------- entry point ----------
 
-def read_items(path, fmt="auto", mapping=None):
-    """-> (items, problems). Duplicate ids keep the first item; problems lists what was dropped."""
+def read_items(path, fmt="auto", mapping=None, keep_doi_only=False):
+    """-> (items, problems). Duplicate ids keep the first item; problems lists what was dropped.
+    keep_doi_only: keep a reference with a DOI but no title or abstract (for `pdfs`, which can look
+    the title up)."""
     path = Path(path)
     if not path.exists():
         raise InputError(f"input file not found: {path}")
@@ -282,7 +284,7 @@ def read_items(path, fmt="auto", mapping=None):
     items, seen, problems = [], set(), []
     for n, r in enumerate(recs, 1):
         it = make_item(r, path.name)
-        if not it.title and not it.abstract:
+        if not it.title and not it.abstract and not (keep_doi_only and it.doi):
             problems.append(f"record {n}: no title and no abstract, skipped")
             continue
         if it.id in seen:

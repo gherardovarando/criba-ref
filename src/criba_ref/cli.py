@@ -132,8 +132,9 @@ def load(args):
     return cfg
 
 
-def items_of(cfg, warn=True):
-    items, problems = readers.read_items(cfg["input"]["file"], cfg["input"]["format"], cfg["input"]["fields"])
+def items_of(cfg, warn=True, keep_doi_only=False):
+    items, problems = readers.read_items(cfg["input"]["file"], cfg["input"]["format"], cfg["input"]["fields"],
+                                         keep_doi_only=keep_doi_only)
     if warn:
         for msg in problems[:20]:
             print(f"warning: {msg}", file=sys.stderr)
@@ -377,7 +378,7 @@ def cmd_pdfs(args):
         opts["sources"] = [x for x in opts["sources"] if x != "unpaywall"]  # it needs a contact address
         print("note: unpaywall skipped: it needs a contact address; set pdfs.mailto to use it (recommended)",
               file=sys.stderr)
-    items, _ = items_of(cfg)
+    items, _ = items_of(cfg, keep_doi_only=True)
     if args.add:
         it = next((x for x in items if x.id == args.add[0]), None)
         if it is None:
